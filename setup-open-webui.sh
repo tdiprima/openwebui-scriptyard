@@ -17,6 +17,8 @@
 #
 set -euo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/Deploy/replace_container.sh"
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -77,32 +79,22 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Remove any existing container with the same name (idempotent re-runs)
-# ---------------------------------------------------------------------------
-if docker ps -a --format '{{.Names}}' | grep -q "^${CONTAINER_NAME}$"; then
-  log "Existing container '${CONTAINER_NAME}' found, removing it..."
-  docker rm -f "${CONTAINER_NAME}"
-fi
-
-# ---------------------------------------------------------------------------
-# 5. Run Open WebUI
+# 4. Run Open WebUI, replacing any existing container (restored on failure)
 # ---------------------------------------------------------------------------
 log "Starting Open WebUI container..."
-docker run -d \
+replace_container "${CONTAINER_NAME}" "${IMAGE}" \
   -p "${WEBUI_PORT}:8080" \
   --add-host=host.docker.internal:host-gateway \
   -e OLLAMA_BASE_URL="${OLLAMA_URL}" \
   -v "${VOLUME_NAME}:/app/backend/data:Z" \
-  --name "${CONTAINER_NAME}" \
-  --restart always \
-  "${IMAGE}"
+  --restart always
 
 # ---------------------------------------------------------------------------
-# 6. Done
+# 5. Done
 # ---------------------------------------------------------------------------
 SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 
-log "Open WebUI is starting up."
+log "Open WebUI is running."
 echo "    Local:   http://localhost:${WEBUI_PORT}"
 [[ -n "${SERVER_IP}" ]] && echo "    Network: http://${SERVER_IP}:${WEBUI_PORT}"
 echo ""
