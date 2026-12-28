@@ -4,17 +4,32 @@ python promote_users.py /app/backend/data/webui.db
 python promote_users.py /data/docker/volumes/open-webui/_data/webui.db
 """
 
-import shutil
+import os
 import sqlite3
 import sys
+import tempfile
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
 
 def backup_db(db_path):
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup_path = f"{db_path}.bak.{timestamp}"
-    shutil.copy2(db_path, backup_path)
+    source_path = Path(db_path)
+    fd, backup_path = tempfile.mkstemp(
+        prefix=f"{source_path.name}.bak.{timestamp}.", dir=source_path.parent
+    )
+    os.close(fd)
+    try:
+        # A plain file copy would miss commits still in the write-ahead log.
+        with (
+            closing(sqlite3.connect(db_path)) as source,
+            closing(sqlite3.connect(backup_path)) as dest,
+        ):
+            source.backup(dest)
+    except BaseException:
+        Path(backup_path).unlink(missing_ok=True)
+        raise
     print(f"🗂️  Backup created: {backup_path}")
     return backup_path
 
@@ -24,7 +39,10 @@ def promote_pending_users(db_path):
         print(f"❌ Database file not found: {db_path}")
         return
 
-    backup_db(db_path)
+    try:
+        backup_db(db_path)
+    except (sqlite3.Error, OSError) as e:
+        raise SystemExit(f"❌ Backup failed, no users promoted: {e}")
 
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
@@ -37,7 +55,7 @@ def promote_pending_users(db_path):
         return
 
     try:
-        cursor.execute("SELECT name, email FROM user WHERE ROLE = 'pending'")
+        cursor.execute("SELECT id, name, email FROM user WHERE ROLE = 'pending'")
         pending_users = cursor.fetchall()
     except sqlite3.OperationalError as e:
         print(f"❌ Query failed: {e}")
@@ -52,12 +70,16 @@ def promote_pending_users(db_path):
     promoted = []
     skipped = []
 
-    for name, email in pending_users:
-        if email.endswith("@your-domain.com"):
-            cursor.execute("UPDATE user SET ROLE = 'user' WHERE name = ?", (name,))
-            promoted.append((name, email))
-        else:
-            skipped.append((name, email))
+    for user_id, name, email in pending_users:
+        changed = 0
+        if email and email.endswith("@your-domain.com"):
+            # Role and email are rechecked in case the row changed since the SELECT.
+            changed = cursor.execute(
+                "UPDATE user SET ROLE = 'user' "
+                "WHERE id = ? AND ROLE = 'pending' AND email = ?",
+                (user_id, email),
+            ).rowcount
+        (promoted if changed else skipped).append((name, email))
 
     conn.commit()
     conn.close()

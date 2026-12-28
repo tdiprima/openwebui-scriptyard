@@ -37,10 +37,17 @@ throttle_seconds = 1  # Pause between uploads (be kind to server!)
 def upload_file(token, file_path):
     url = "http://localhost:3000/api/v1/files/"
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    files = {"file": open(file_path, "rb")}
-    response = requests.post(url, headers=headers, files=files, timeout=30)
-    files["file"].close()
-    return response.json()
+    # Wait for processing: the server rejects adding an unprocessed file to a collection.
+    params = {"process_in_background": "false"}
+    with open(file_path, "rb") as f:
+        response = requests.post(
+            url, headers=headers, params=params, files={"file": f}, timeout=300
+        )
+    response.raise_for_status()
+    result = response.json()
+    if not isinstance(result, dict) or not result.get("id"):
+        raise ValueError("upload response has no file id")
+    return result["id"]
 
 
 def add_file_to_knowledge(token, knowledge_id, file_id):
@@ -48,7 +55,10 @@ def add_file_to_knowledge(token, knowledge_id, file_id):
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     data = {"file_id": file_id}
     response = requests.post(url, headers=headers, json=data, timeout=30)
-    return response.json()
+    response.raise_for_status()
+    result = response.json()
+    if not isinstance(result, dict) or result.get("id") != knowledge_id:
+        raise ValueError("response does not confirm the collection was updated")
 
 
 def load_progress(file_path):
@@ -72,8 +82,15 @@ if not Path(directory_path).is_dir():
     raise ValueError(f"The directory {directory_path} does not exist")
 
 # Load progress so far
-uploaded_files = load_progress(uploaded_file_ids_path)  # stores file names
+# Lines are "filename<TAB>file_id"; older lines have only the filename.
+uploaded_files = {
+    name: file_id
+    for name, _, file_id in (
+        line.partition("\t") for line in load_progress(uploaded_file_ids_path)
+    )
+}
 added_file_ids = load_progress(added_to_collection_path)  # stores file ids
+failures = 0
 
 for filename in os.listdir(directory_path):
     file_path = Path(directory_path) / filename
@@ -81,39 +98,37 @@ for filename in os.listdir(directory_path):
         print(f"Skipping {file_path}, not a file.")
         continue
     if filename in uploaded_files:
-        print(f"Already uploaded {filename}, skipping.")
-        continue
+        file_id = uploaded_files[filename]
+        if not file_id or file_id in added_file_ids:
+            print(f"Already uploaded {filename}, skipping.")
+            continue
+        print(f"Already uploaded {filename}, retrying add to collection.")
+    else:
+        print(f"Uploading {file_path}...")
+        try:
+            file_id = upload_file(token, file_path)
+        except Exception as e:
+            print(f"Error uploading {filename}: {e}")
+            failures += 1
+            continue  # move on
+        print(f"Uploaded {filename}: {file_id}")
 
-    print(f"Uploading {file_path}...")
-    try:
-        result = upload_file(token, file_path)
-        print(f"Upload result: {result}")
-    except Exception as e:
-        print(f"Error uploading {filename}: {e}")
-        continue  # move on
-
-    file_id = result.get("id")
-    if not file_id:
-        print(
-            f"Warning: No id in response for {file_path}, skipping adding to collection."
-        )
-        continue
-
-    save_progress(uploaded_file_ids_path, filename)  # Track uploaded filename
-
-    if file_id in added_file_ids:
-        print(f"Already added file_id {file_id} to collection, skipping.")
-        continue
+        # Track the id too, so a failed add can be retried without re-uploading
+        save_progress(uploaded_file_ids_path, f"{filename}\t{file_id}")
 
     try:
-        response = add_file_to_knowledge(token, knowledge_id, file_id)
-        print(f"Added to collection: {response}")
+        add_file_to_knowledge(token, knowledge_id, file_id)
+        print(f"Added to collection: {file_id}")
     except Exception as e:
         print(f"Error adding {file_id} to collection: {e}")
+        failures += 1
         continue
 
     save_progress(added_to_collection_path, file_id)  # Track added file_id
 
     time.sleep(throttle_seconds)  # Respectful pause
+
+if failures:
+    raise SystemExit(f"❌ {failures} file(s) failed. Re-run to retry.")
 
 print("✅ Done! Safe to re-run if anything borks.")
